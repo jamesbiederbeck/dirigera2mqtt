@@ -80,3 +80,62 @@ def test_light_command_sends_one_attribute_per_patch_in_order():
     b.hub.calls.clear()
     b.handle_command("l_1", '{"state": "OFF", "brightness": 50}')
     assert b.hub.calls == [{"isOn": False}]
+
+
+def bulb(dev_id, on, level, sets=(), room=None, temp=True, reachable=True):
+    can = ["isOn", "lightLevel"] + (["colorTemperature"] if temp else [])
+    attrs = {"isOn": on, "lightLevel": level}
+    if temp:
+        attrs.update(colorTemperature=2700, colorTemperatureMin=4000, colorTemperatureMax=2200)
+    d = {"id": dev_id, "type": "light", "deviceType": "light", "isReachable": reachable,
+         "capabilities": {"canReceive": can}, "attributes": attrs,
+         "deviceSet": [{"id": s, "name": f"Group {s}"} for s in sets]}
+    if room:
+        d["room"] = {"id": room, "name": f"Room {room}"}
+    return d
+
+
+def test_light_groups_from_device_sets_and_optional_rooms():
+    devices = [bulb("a_1", True, 40, sets=["s1"], room="r1"), bulb("b_1", False, 80, sets=["s1"], room="r1"),
+               bulb("c_1", True, 10, room="r2"),
+               {"id": "o_1", "type": "outlet", "deviceSet": [{"id": "s1", "name": "Group s1"}]}]
+    groups = bridge.light_groups(devices, rooms=False)
+    assert list(groups) == ["set_s1"]
+    assert [m["id"] for m in groups["set_s1"]["members"]] == ["a_1", "b_1"]  # outlet left out
+    assert bridge._group_area(groups["set_s1"]) == "Room r1"
+    assert sorted(bridge.light_groups(devices, rooms=True)) == ["room_r1", "room_r2", "set_s1"]
+
+
+def test_group_state_follows_members_that_are_on():
+    group = bridge.light_groups([bulb("a_1", True, 40, sets=["s1"]), bulb("b_1", True, 80, sets=["s1"]),
+                                 bulb("c_1", False, 5, sets=["s1"])], rooms=False)["set_s1"]
+    assert bridge.group_state(group) == {"isReachable": True, "state": "ON", "members": 3, "members_on": 2,
+                                         "brightness": 60, "color_temp": 2700, "color_mode": "color_temp"}
+    for m in group["members"]:
+        m["attributes"]["isOn"] = False
+    assert bridge.group_state(group)["state"] == "OFF"
+    for m in group["members"]:
+        m["isReachable"] = False
+    assert bridge.group_state(group)["isReachable"] is False
+
+
+def test_group_discovery_uses_union_of_member_modes():
+    group = bridge.light_groups([bulb("a_1", True, 40, sets=["s1"], temp=False),
+                                 bulb("b_1", True, 80, sets=["s1"])], rooms=False)["set_s1"]
+    cfg = bridge.group_entity("set_s1", group)
+    assert cfg["supported_color_modes"] == ["color_temp"]
+    assert (cfg["min_kelvin"], cfg["max_kelvin"]) == (2200, 4000)
+    assert cfg["command_topic"] == "dirigera/group/set_s1/set"
+
+
+class FakeGroupHub(FakeHub):
+    def set_group_attributes(self, kind, group_id, attributes):
+        self.calls.append((kind, group_id, attributes))
+
+
+def test_group_command_patches_the_group_not_each_bulb():
+    b = bridge.Bridge.__new__(bridge.Bridge)
+    b.hub, b.lock = FakeGroupHub(), __import__("threading").RLock()
+    b.light_groups = {"set_s1": {"kind": "set", "id": "s1", "members": []}}
+    b.handle_group_command("set_s1", '{"state": "ON", "brightness": 30}')
+    assert b.hub.calls == [("set", "s1", {"isOn": True}), ("set", "s1", {"lightLevel": 30})]

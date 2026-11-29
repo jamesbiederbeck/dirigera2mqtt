@@ -39,6 +39,7 @@ MQTT_PASSWORD = os.environ.get("MQTT_PASSWORD") or None
 PREFIX = os.environ.get("MQTT_PREFIX", "dirigera")
 DISCOVERY = os.environ.get("HA_DISCOVERY_PREFIX", "homeassistant")
 RESYNC_SECONDS = int(os.environ.get("RESYNC_SECONDS", "300"))
+EXPOSE_ROOMS = os.environ.get("EXPOSE_ROOMS", "false").strip().lower() in ("1", "true", "yes", "on")
 BRIDGE_STATUS = f"{PREFIX}/bridge/status"
 
 
@@ -67,6 +68,12 @@ class Hub:
     def set_attributes(self, device_id, attributes):
         self._check(requests.patch(f"{self.base}/devices/{device_id}", headers=self.headers,
                                    json=[{"attributes": attributes}], verify=False, timeout=15))
+
+    def set_group_attributes(self, kind, group_id, attributes):
+        """kind is "set" (an app group / device set) or "room"; only the group's lights are addressed."""
+        self._check(requests.patch(f"{self.base}/devices/{kind}/{group_id}", params={"deviceType": "light"},
+                                   headers=self.headers, json=[{"attributes": attributes}],
+                                   verify=False, timeout=15))
 
 
 def pair(host, token_file):
@@ -229,6 +236,92 @@ def entities(device, is_primary):
                                     "value_template": "{{ value_json.batteryPercentage }}"}
 
 
+# ------------------------------------------------------------------- light groups
+
+def light_groups(devices, rooms=EXPOSE_ROOMS):
+    """Groups of lights keyed "set_<id>" (groups made in the IKEA app) and, optionally, "room_<id>".
+
+    The hub has no endpoint listing group members, but every device carries its deviceSet
+    memberships and room, so the groups are derived from the device list.
+    """
+    groups = {}
+    for d in devices:
+        if d.get("type") != "light":
+            continue
+        refs = [("set", s) for s in d.get("deviceSet") or []]
+        if rooms and d.get("room"):
+            refs.append(("room", d["room"]))
+        for kind, ref in refs:
+            if not ref.get("id"):
+                continue
+            g = groups.setdefault(f"{kind}_{ref['id']}", {"kind": kind, "id": ref["id"],
+                                                          "name": ref.get("name") or ref["id"],
+                                                          "members": []})
+            g["members"].append(d)
+    for g in groups.values():
+        g["members"].sort(key=lambda d: d["id"])
+    return groups
+
+
+def _group_modes(members):
+    modes = set()
+    for m in members:
+        modes.update(_light_modes(m))
+    colour = [m for m in ("color_temp", "hs") if m in modes]
+    if colour:
+        return colour
+    return ["brightness"] if "brightness" in modes else ["onoff"]
+
+
+def group_entity(key, group):
+    """Discovery config (without device/availability) for one light group."""
+    members = group["members"]
+    modes = _group_modes(members)
+    cfg = {"name": None, "schema": "json", "brightness": modes != ["onoff"],
+           "brightness_scale": 100, "supported_color_modes": modes,
+           "command_topic": f"{PREFIX}/group/{key}/set"}
+    if "color_temp" in modes:
+        ranges = [sorted((a.get("colorTemperatureMin", 2200), a.get("colorTemperatureMax", 4000)))
+                  for a in ((m.get("attributes") or {}) for m in members) if "colorTemperature" in a] \
+            or [(2200, 4000)]
+        cfg.update({"color_temp_kelvin": True, "min_kelvin": min(r[0] for r in ranges),
+                    "max_kelvin": max(r[1] for r in ranges)})
+    return cfg
+
+
+def group_state(group):
+    """ON when any reachable member is on; level/colour follow the members that are on."""
+    members = group["members"]
+    reachable = [m for m in members if m.get("isReachable")]
+    on = [m for m in reachable if (m.get("attributes") or {}).get("isOn")]
+    pool = on or reachable or members
+    p = {"isReachable": bool(reachable), "state": "ON" if on else "OFF",
+         "members": len(members), "members_on": len(on)}
+    levels = [m["attributes"]["lightLevel"] for m in pool if "lightLevel" in (m.get("attributes") or {})]
+    if levels:
+        p["brightness"] = round(sum(levels) / len(levels))
+    modes = _group_modes(members)
+    temps = [m for m in pool if "colorTemperature" in (m.get("attributes") or {})]
+    hues = [m for m in pool if {"colorHue", "colorSaturation"} <= set(m.get("attributes") or {})]
+    if temps:
+        p["color_temp"] = temps[0]["attributes"]["colorTemperature"]
+    if hues:
+        a = hues[0]["attributes"]
+        p["color"] = {"h": a["colorHue"], "s": round(a["colorSaturation"] * 100, 1)}
+    if "hs" in modes and hues and hues[0]["attributes"].get("colorMode") == "color":
+        p["color_mode"] = "hs"
+    else:
+        p["color_mode"] = modes[0]
+    return p
+
+
+def _group_area(group):
+    if group["kind"] == "room":
+        return group["name"]
+    names = {(m.get("room") or {}).get("name") for m in group["members"]}
+    return names.pop() if len(names) == 1 else None
+
+
 # ------------------------------------------------------------------- bridge
 
 class Bridge:
@@ -238,6 +331,7 @@ class Bridge:
         self.devices = {}          # id -> device dict (REST snapshot + websocket updates)
         self.last_state = {}       # id -> last published state JSON
         self.config_topics = set()
+        self.light_groups = {}     # "set_<id>"/"room_<id>" -> group (members are dicts in self.devices)
         self.failure = []          # AuthError raised on any thread stops the bridge
         self.mqtt = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"dirigera2mqtt-{socket.gethostname()}")
         if MQTT_USERNAME:
@@ -253,7 +347,7 @@ class Bridge:
             log.error("MQTT connect failed: %s", reason_code)
             return
         log.info("MQTT connected to %s:%s", MQTT_HOST, MQTT_PORT)
-        client.subscribe([(f"{PREFIX}/+/set", 0), (f"{DISCOVERY}/status", 0)])
+        client.subscribe([(f"{PREFIX}/+/set", 0), (f"{PREFIX}/group/+/set", 0), (f"{DISCOVERY}/status", 0)])
         client.publish(BRIDGE_STATUS, "online", retain=True)
         if self.devices:
             self.publish_all(force=True)
@@ -263,13 +357,17 @@ class Bridge:
             if msg.payload == b"online":  # Home Assistant restarted
                 self.publish_all(force=True)
             return
-        device_id = msg.topic.split("/")[-2]
+        parts = msg.topic.split("/")
+        target = parts[-2]
         try:
-            self.handle_command(device_id, msg.payload.decode())
+            if len(parts) >= 4 and parts[-3] == "group":
+                self.handle_group_command(target, msg.payload.decode())
+            else:
+                self.handle_command(target, msg.payload.decode())
         except AuthError as e:
             self.failure.append(e)
         except Exception:
-            log.exception("command for %s failed: %r", device_id, msg.payload)
+            log.exception("command for %s failed: %r", target, msg.payload)
 
     def handle_command(self, device_id, payload):
         with self.lock:
@@ -277,23 +375,35 @@ class Bridge:
         if not device or device.get("type") not in ("light", "outlet"):
             log.warning("ignoring command for unknown/non-controllable device %s", device_id)
             return
+        self._send_light_command(lambda attrs: self.hub.set_attributes(device_id, attrs), payload)
+
+    def handle_group_command(self, key, payload):
+        with self.lock:
+            group = self.light_groups.get(key)
+        if not group:
+            log.warning("ignoring command for unknown light group %s", key)
+            return
+        self._send_light_command(
+            lambda attrs: self.hub.set_group_attributes(group["kind"], group["id"], attrs), payload)
+
+    @staticmethod
+    def _send_light_command(send, payload):
         if payload in ("ON", "OFF"):
             cmd = {"state": payload}
         else:
             cmd = json.loads(payload)
         # The hub takes one attribute per PATCH (like the dirigera library); order matters.
         if cmd.get("state") == "OFF":
-            self.hub.set_attributes(device_id, {"isOn": False})
+            send({"isOn": False})
             return
         if cmd.get("state") == "ON":
-            self.hub.set_attributes(device_id, {"isOn": True})
+            send({"isOn": True})
         if "brightness" in cmd:
-            self.hub.set_attributes(device_id, {"lightLevel": max(1, min(100, int(cmd["brightness"])))})
+            send({"lightLevel": max(1, min(100, int(cmd["brightness"])))})
         if "color_temp" in cmd:
-            self.hub.set_attributes(device_id, {"colorTemperature": int(cmd["color_temp"])})
+            send({"colorTemperature": int(cmd["color_temp"])})
         if "color" in cmd and "h" in cmd["color"]:
-            self.hub.set_attributes(device_id, {"colorHue": float(cmd["color"]["h"]),
-                                                "colorSaturation": float(cmd["color"]["s"]) / 100})
+            send({"colorHue": float(cmd["color"]["h"]), "colorSaturation": float(cmd["color"]["s"]) / 100})
 
     # ---- publishing
     def _groups(self):
@@ -325,6 +435,22 @@ class Bridge:
                         self.mqtt.publish(topic, json.dumps(cfg), retain=True)
                         topics.add(topic)
                     self.publish_state(d, force)
+            self.light_groups = light_groups(self.devices.values())
+            for key, group in self.light_groups.items():
+                topic = f"{DISCOVERY}/light/dirigera_{key}/light/config"
+                state_topic = f"{PREFIX}/group/{key}/state"
+                ha_device = {"identifiers": [f"dirigera_{key}"], "manufacturer": "IKEA", "name": group["name"],
+                             "model": "Room lights" if group["kind"] == "room" else "Light group"}
+                if _group_area(group):
+                    ha_device["suggested_area"] = _group_area(group)
+                cfg = dict(group_entity(key, group), unique_id=f"dirigera_{key}_light", state_topic=state_topic,
+                           device=ha_device, availability_mode="all", availability=[
+                               {"topic": BRIDGE_STATUS},
+                               {"topic": state_topic,
+                                "value_template": "{{ 'online' if value_json.isReachable else 'offline' }}"}])
+                self.mqtt.publish(topic, json.dumps(cfg), retain=True)
+                topics.add(topic)
+                self.publish_group_state(key, group, force)
             for stale in self.config_topics - topics:  # device removed from the hub
                 self.mqtt.publish(stale, "", retain=True)
             self.config_topics = topics
@@ -334,6 +460,13 @@ class Bridge:
         if force or self.last_state.get(device["id"]) != payload:
             self.mqtt.publish(f"{PREFIX}/{device['id']}/state", payload, retain=True)
             self.last_state[device["id"]] = payload
+
+    def publish_group_state(self, key, group, force=False):
+        topic = f"{PREFIX}/group/{key}/state"
+        payload = json.dumps(group_state(group), sort_keys=True)
+        if force or self.last_state.get(topic) != payload:
+            self.mqtt.publish(topic, payload, retain=True)
+            self.last_state[topic] = payload
 
     # ---- hub sync
     def resync(self):
@@ -345,7 +478,9 @@ class Bridge:
 
     def apply_event(self, event):
         etype, data = event.get("type"), event.get("data") or {}
-        if etype in ("deviceAdded", "deviceRemoved", "deviceConfigurationChanged"):
+        if etype in ("deviceAdded", "deviceRemoved", "deviceConfigurationChanged",
+                     "deviceSetCreated", "deviceSetUpdated", "deviceSetDeleted",
+                     "roomCreated", "roomUpdated", "roomDeleted"):
             log.info("%s for %s; resyncing", etype, data.get("id"))
             self.resync()
             return
@@ -363,6 +498,12 @@ class Bridge:
                     elif k != "id":
                         device[k] = copy.deepcopy(v)
                 self.publish_state(device)
+                if "deviceSet" in data or "room" in data:  # membership moved; rebuild groups
+                    self.publish_all()
+                else:
+                    for key, group in self.light_groups.items():
+                        if any(m is device for m in group["members"]):
+                            self.publish_group_state(key, group)
         if unknown:
             self.resync()
 
